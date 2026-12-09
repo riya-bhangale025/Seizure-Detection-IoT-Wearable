@@ -1,888 +1,671 @@
-/************************************************************
-  ESP32 WEARABLE VIGOROUS-MOVEMENT ALERT + EMERGENCY SMS
-
-  Board: ESP32 DevKit V1
-
-  Sensors:
-    MPU6500
-    MAX30102
-    NEO-6M GPS
-    SIM800L GSM
-
-  Features:
-    Hand-shaking detection sustained for 10 seconds
-    5-second cancellation countdown
-    Buzzer and red LED alarm
-    Automatic emergency SMS
-    GPS location in SMS when available
-    Physical SOS and Cancel buttons
-    Blynk IoT monitoring
-    MAX30102 estimated HR and SpO2 (experimental; not medical-grade)
-
-  GPIO CHANGES:
-    Green LED = GPIO 33
-    Buzzer    = GPIO 25
-************************************************************/
-
 // ---------------- BLYNK CONFIGURATION ----------------
-#define BLYNK_TEMPLATE_ID "YOUR_TEMPLATE_ID"
+#define BLYNK_TEMPLATE_ID "TMPL3b4ECEQy1"
 #define BLYNK_TEMPLATE_NAME "Seizure Wearable"
-#define BLYNK_AUTH_TOKEN "YOUR_BLYNK_AUTH_TOKEN"
+#define BLYNK_AUTH_TOKEN "mxsI0pRTUXDnnw99BrBR-zgXNfBrWuh9"
+#define BLYNK_PRINT Serial
 
 #include <WiFi.h>
 #include <BlynkSimpleEsp32.h>
 #include <Wire.h>
 #include <TinyGPSPlus.h>
 #include "MAX30105.h"
-#include "spo2_algorithm.h"
 
-// ---------------- WIFI ----------------
+// ---------------- WIFI CONFIGURATION ----------------
+char ssid[] = "YB";
+char pass[] = "Y12345678";
 
-char ssid[] = "YOUR_WIFI_NAME";
-char pass[] = "YOUR_WIFI_PASSWORD";
+// ---------------- EMERGENCY NUMBER ------------------
+// Enter your number privately in international format.
+const char EMERGENCY_PHONE[] = "+919420665703";// change this number
 
-// ---------------- EMERGENCY NUMBER ----------------
+// ---------------- PIN CONFIGURATION -----------------
+#define I2C_SDA       21
+#define I2C_SCL       22
 
-const char EMERGENCY_PHONE[] = "+91XXXXXXXXXX";
+#define GPS_RX        16
+#define GPS_TX        17
 
-// ---------------- PIN CONFIGURATION ----------------
+#define GSM_RX        27
+#define GSM_TX        26
 
-#define MPU_ADDR       0x68
+#define GREEN_LED     33
+#define RED_LED       32
+#define BUZZER_PIN    25
 
-#define GPS_RX         16
-#define GPS_TX         17
-
-#define GSM_RX         27
-#define GSM_TX         26
-
-#define GREEN_LED      33
-#define RED_LED        32
-#define BUZZER_PIN     25
-
-#define SOS_BUTTON     18
+#define SOS_BUTTON    18
 #define CANCEL_BUTTON 19
 
-// ---------------- OBJECTS ----------------
-
-HardwareSerial GPSserial(2);
-HardwareSerial GSMserial(1);
+// ---------------- OBJECTS ---------------------------
+HardwareSerial gpsSerial(2);
+HardwareSerial gsmSerial(1);
 
 TinyGPSPlus gps;
-MAX30105 maxSensor;
-
+MAX30105 particleSensor;
 BlynkTimer timer;
 
-// ---------------- SENSOR VARIABLES ----------------
+// ---------------- MPU CONFIGURATION -----------------
+#define MPU_ADDRESS 0x68
 
-bool mpuReady = false;
-bool maxReady = false;
+bool mpuAvailable = false;
+bool maxAvailable = false;
 
-float accX = 0;
-float accY = 0;
-float accZ = 0;
-
-float gyroX = 0;
-float gyroY = 0;
-float gyroZ = 0;
-
+float ax = 0, ay = 0, az = 0;
+float gx = 0, gy = 0, gz = 0;
 float accelerationMagnitude = 0;
-float gyroMagnitude = 0;
 
-long irValue = 0;
-long redValue = 0;
+uint16_t mpuWhoAmI = 0;
 
-// MAX30102 pulse-oximetry buffers (100 samples per calculation window)
-static const int MAX_BUFFER_SIZE = 100;
-uint32_t redBuffer[MAX_BUFFER_SIZE];
-uint32_t irBuffer[MAX_BUFFER_SIZE];
-int32_t calculatedHeartRate = 0;
-int32_t calculatedSpO2 = 0;
-int8_t heartRateValid = 0;
-int8_t spo2Valid = 0;
-bool vitalsValid = false;
-bool maxFingerPresent = false;
-int maxSamplesCollected = 0;
-unsigned long lastVitalsPrint = 0;
+// ---------------- SENSOR VALUES ---------------------
+long maxIR = 0;
 
-// Adjust this threshold only after observing your sensor's raw IR values.
-const uint32_t IR_FINGER_THRESHOLD = 50000;
+double latitude = 0;
+double longitude = 0;
 
-// ---------------- CONTINUOUS HAND-SHAKING ALERT SETTINGS ----------------
+bool gpsFixed = false;
+bool gsmRegistered = false;
 
-// Starting thresholds for gentle-to-moderate repeated hand shaking.
-// Tune these from Serial Monitor readings while wearing the device.
-// Acceleration magnitude includes gravity, so compare its deviation from 1 g.
-const float ACCEL_SHAKE_DEVIATION_G = 0.20;  // |magnitude - 1 g|
-const float GYRO_SHAKE_THRESHOLD_DPS = 35.0; // combined gyro magnitude
-
-const unsigned long REQUIRED_SHAKE_DURATION_MS = 10000; // 10 continuous seconds
-const unsigned long SHAKE_GAP_TOLERANCE_MS = 300;       // allow brief pauses
-const unsigned long CANCEL_COUNTDOWN_MS = 5000;
-const unsigned long MOTION_COOLDOWN_MS = 60000;
-
-// ---------------- HAND-SHAKING STATE ----------------
-
-bool shakingInProgress = false;
-unsigned long shakeStartTime = 0;
-unsigned long lastShakeSampleTime = 0;
-unsigned long motionCooldownUntil = 0;
-
-// ---------------- ALARM STATE ----------------
-
-bool alertActive = false;
+// ---------------- SYSTEM STATE -----------------------
+bool alarmActive = false;
 bool smsSent = false;
 
-String alertReason = "";
-String systemStatus = "SYSTEM STARTING";
+bool previousSOS = HIGH;
+bool previousCancel = HIGH;
 
-unsigned long alertStartTime = 0;
-unsigned long lastBuzzerTime = 0;
+unsigned long lastWiFiAttempt = 0;
+unsigned long lastBlynkAttempt = 0;
+unsigned long lastSensorRead = 0;
+unsigned long lastGPSRead = 0;
+unsigned long lastBlink = 0;
 
-bool buzzerState = false;
+bool redState = false;
 
-// ---------------- BUTTON TIMING ----------------
-
-unsigned long lastSOSPress = 0;
-unsigned long lastCancelPress = 0;
-
-const unsigned long BUTTON_DEBOUNCE_MS = 800;
-
-// ---------------- SENSOR TIMING ----------------
-
-unsigned long lastMPURead = 0;
-unsigned long lastMAXRead = 0;
-
-// ---------------- DECLARATIONS ----------------
-
-bool setupMPU6500();
-bool readMPU6500();
-
-void processVigorousMovement();
-void startMovementAlert();
-void cancelAlert();
-
-void triggerManualSOS();
-void sendEmergencySMS();
-bool sendSMS(String message);
-
-bool waitForGSMResponse(
-  const char *expected,
-  unsigned long timeout
-);
-
-void updateGPS();
-void updateBuzzer();
-void updateBlynk();
+// ---------------- FUNCTION DECLARATIONS --------------
+bool mpuWrite(uint8_t reg, uint8_t value);
+bool mpuReadBytes(uint8_t reg, uint8_t *data, uint8_t len);
+bool readMPU();
+void readGPS();
 void readMAX30102();
+void updateBlynk();
+void checkButtons();
+void updateAlarmOutputs();
+void triggerSOS(const char *reason);
+void cancelAlarm();
+bool sendEmergencySMS();
+bool waitForGSM(const char *expected, uint32_t timeout);
+void initializeGSM();
+void checkGSMRegistration();
+void reconnectWiFi();
+void reconnectBlynk();
 
-// ====================================================
-// MPU6500 INITIALIZATION
-// ====================================================
+// =====================================================
+// MPU6500 LOW-LEVEL FUNCTIONS
+// =====================================================
 
-bool setupMPU6500() {
+bool mpuWrite(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPU_ADDRESS);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
 
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x6B);
-  Wire.write(0x00);
-
-  if (Wire.endTransmission() != 0) {
-    return false;
-  }
-
-  delay(100);
-
-  // Accelerometer +/-4g
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x1C);
-  Wire.write(0x08);
-
-  if (Wire.endTransmission() != 0) {
-    return false;
-  }
-
-  // Gyroscope +/-500 dps
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x1B);
-  Wire.write(0x08);
-
-  if (Wire.endTransmission() != 0) {
-    return false;
-  }
-
-  // Digital low-pass filter
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x1A);
-  Wire.write(0x03);
-  Wire.endTransmission();
-
-  // Check identity
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x75);
+bool mpuReadBytes(uint8_t reg, uint8_t *data, uint8_t len) {
+  Wire.beginTransmission(MPU_ADDRESS);
+  Wire.write(reg);
 
   if (Wire.endTransmission(false) != 0) {
     return false;
   }
 
-  if (Wire.requestFrom(MPU_ADDR, 1) != 1) {
+  uint8_t received = Wire.requestFrom(
+    (uint8_t)MPU_ADDRESS,
+    (uint8_t)len
+  );
+
+  if (received != len) {
     return false;
   }
 
-  uint8_t who = Wire.read();
+  for (uint8_t i = 0; i < len; i++) {
+    data[i] = Wire.read();
+  }
+
+  return true;
+}
+
+bool initializeMPU() {
+  uint8_t who = 0;
+
+  if (!mpuReadBytes(0x75, &who, 1)) {
+    Serial.println("MPU6500 NOT FOUND");
+    return false;
+  }
 
   Serial.print("MPU WHO_AM_I: 0x");
   Serial.println(who, HEX);
 
-  return (
-    who == 0x70 ||
-    who == 0x68 ||
-    who == 0x71 ||
-    who == 0x73
-  );
+  // MPU6500 commonly reports 0x70.
+  // MPU6050 commonly reports 0x68.
+  if (who != 0x70 && who != 0x68 &&
+      who != 0x71 && who != 0x73) {
+    Serial.println("Unsupported MPU identity");
+    return false;
+  }
+
+  // Wake up sensor
+  mpuWrite(0x6B, 0x00);
+  delay(100);
+
+  // Accelerometer range: +/-4g
+  mpuWrite(0x1C, 0x08);
+
+  // Gyroscope range: +/-500 degrees/sec
+  mpuWrite(0x1B, 0x08);
+
+  // Digital low-pass filter
+  mpuWrite(0x1A, 0x03);
+
+  delay(100);
+
+  Serial.println("MPU INITIALIZED");
+  return true;
 }
 
-// ====================================================
-// READ MPU6500
-// ====================================================
+bool readMPU() {
+  uint8_t data[14];
 
-bool readMPU6500() {
-
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x3B);
-
-  if (Wire.endTransmission(false) != 0) {
+  if (!mpuReadBytes(0x3B, data, 14)) {
     return false;
   }
 
-  if (Wire.requestFrom(MPU_ADDR, 14) != 14) {
-    return false;
-  }
+  int16_t rawAX = (int16_t)((data[0] << 8) | data[1]);
+  int16_t rawAY = (int16_t)((data[2] << 8) | data[3]);
+  int16_t rawAZ = (int16_t)((data[4] << 8) | data[5]);
 
-  int16_t ax = (Wire.read() << 8) | Wire.read();
-  int16_t ay = (Wire.read() << 8) | Wire.read();
-  int16_t az = (Wire.read() << 8) | Wire.read();
+  int16_t rawGX = (int16_t)((data[8] << 8) | data[9]);
+  int16_t rawGY = (int16_t)((data[10] << 8) | data[11]);
+  int16_t rawGZ = (int16_t)((data[12] << 8) | data[13]);
 
-  int16_t temperature = (Wire.read() << 8) | Wire.read();
+  // +/-4g: 8192 LSB/g
+  // Convert to m/s2
+  ax = (rawAX / 8192.0) * 9.80665;
+  ay = (rawAY / 8192.0) * 9.80665;
+  az = (rawAZ / 8192.0) * 9.80665;
 
-  int16_t gx = (Wire.read() << 8) | Wire.read();
-  int16_t gy = (Wire.read() << 8) | Wire.read();
-  int16_t gz = (Wire.read() << 8) | Wire.read();
-
-  accX = ax / 8192.0;
-  accY = ay / 8192.0;
-  accZ = az / 8192.0;
-
-  gyroX = gx / 65.5;
-  gyroY = gy / 65.5;
-  gyroZ = gz / 65.5;
+  // +/-500 degrees/sec: 65.5 LSB/(degree/sec)
+  // Convert to rad/s
+  gx = (rawGX / 65.5) * 0.0174533;
+  gy = (rawGY / 65.5) * 0.0174533;
+  gz = (rawGZ / 65.5) * 0.0174533;
 
   accelerationMagnitude = sqrt(
-    accX * accX +
-    accY * accY +
-    accZ * accZ
-  );
-
-  gyroMagnitude = sqrt(
-    gyroX * gyroX +
-    gyroY * gyroY +
-    gyroZ * gyroZ
+    ax * ax + ay * ay + az * az
   );
 
   return true;
 }
 
-// ====================================================
-// GPS
-// ====================================================
-
-void updateGPS() {
-
-  while (GPSserial.available()) {
-    gps.encode(GPSserial.read());
-  }
-}
-
-// ====================================================
+// =====================================================
 // MAX30102
-// ====================================================
+// =====================================================
+
+bool initializeMAX30102() {
+  if (!particleSensor.begin(Wire, I2C_SPEED_STANDARD)) {
+    Serial.println("MAX30102 NOT FOUND");
+    return false;
+  }
+
+  // Default sensor configuration
+  particleSensor.setup();
+
+  particleSensor.setPulseAmplitudeRed(0x1F);
+  particleSensor.setPulseAmplitudeIR(0x1F);
+  particleSensor.setPulseAmplitudeGreen(0);
+
+  Serial.println("MAX30102 INITIALIZED");
+  return true;
+}
 
 void readMAX30102() {
+  if (!maxAvailable) return;
 
-  if (!maxReady) {
-    return;
+  maxIR = particleSensor.getIR();
+}
+
+// =====================================================
+// GPS
+// =====================================================
+
+void readGPS() {
+  while (gpsSerial.available()) {
+    gps.encode(gpsSerial.read());
   }
 
-  // Drain every available FIFO sample; call this function frequently from loop().
-  maxSensor.check();
+  gpsFixed = gps.location.isValid() &&
+             gps.location.age() < 10000;
 
-  while (maxSensor.available()) {
-
-    redValue = maxSensor.getRed();
-    irValue = maxSensor.getIR();
-    maxSensor.nextSample();
-
-    maxFingerPresent = (irValue > IR_FINGER_THRESHOLD);
-
-    if (!maxFingerPresent) {
-      maxSamplesCollected = 0;
-      vitalsValid = false;
-      heartRateValid = 0;
-      spo2Valid = 0;
-      continue;
-    }
-
-    redBuffer[maxSamplesCollected] = (uint32_t)redValue;
-    irBuffer[maxSamplesCollected] = (uint32_t)irValue;
-    maxSamplesCollected++;
-
-    if (maxSamplesCollected >= MAX_BUFFER_SIZE) {
-
-      maxim_heart_rate_and_oxygen_saturation(
-        irBuffer,
-        MAX_BUFFER_SIZE,
-        redBuffer,
-        &calculatedSpO2,
-        &spo2Valid,
-        &calculatedHeartRate,
-        &heartRateValid
-      );
-
-      vitalsValid =
-        heartRateValid &&
-        spo2Valid &&
-        calculatedHeartRate >= 40 &&
-        calculatedHeartRate <= 200 &&
-        calculatedSpO2 >= 70 &&
-        calculatedSpO2 <= 100;
-
-      if (vitalsValid) {
-        Serial.print("Estimated Heart Rate: ");
-        Serial.print(calculatedHeartRate);
-        Serial.println(" BPM");
-
-        Serial.print("Estimated SpO2: ");
-        Serial.print(calculatedSpO2);
-        Serial.println(" %");
-      } else {
-        Serial.println("MAX30102: readings invalid/unreliable; reposition sensor.");
-      }
-
-      Serial.print("Raw RED: ");
-      Serial.print(redValue);
-      Serial.print(" | Raw IR: ");
-      Serial.println(irValue);
-
-      // Overlap windows by shifting half the samples to keep updating.
-      for (int i = 0; i < MAX_BUFFER_SIZE / 2; i++) {
-        redBuffer[i] = redBuffer[i + MAX_BUFFER_SIZE / 2];
-        irBuffer[i] = irBuffer[i + MAX_BUFFER_SIZE / 2];
-      }
-      maxSamplesCollected = MAX_BUFFER_SIZE / 2;
-    }
+  if (gpsFixed) {
+    latitude = gps.location.lat();
+    longitude = gps.location.lng();
   }
 }
 
-// ====================================================
-// CONTINUOUS HAND-SHAKING DETECTION
-// ====================================================
-
-void processVigorousMovement() {
-
-  if (!mpuReady || alertActive) {
-    shakingInProgress = false;
-    return;
-  }
-
-  unsigned long now = millis();
-
-  if (now < motionCooldownUntil) {
-    return;
-  }
-
-  // Detect repeated movement using either acceleration variation
-  // around 1 g or angular velocity. These are tunable prototype thresholds.
-  bool shakeDetected =
-    (fabs(accelerationMagnitude - 1.0) >= ACCEL_SHAKE_DEVIATION_G) ||
-    (gyroMagnitude >= GYRO_SHAKE_THRESHOLD_DPS);
-
-  if (shakeDetected) {
-
-    if (!shakingInProgress) {
-      shakingInProgress = true;
-      shakeStartTime = now;
-      Serial.println("HAND-SHAKING DETECTED - KEEP MOVING FOR 10 SECONDS");
-    }
-
-    lastShakeSampleTime = now;
-
-    unsigned long shakeDuration = now - shakeStartTime;
-
-    if (shakeDuration >= REQUIRED_SHAKE_DURATION_MS) {
-
-      Serial.println("10 SECONDS OF CONTINUOUS HAND-SHAKING DETECTED");
-      Serial.print("Acceleration magnitude: ");
-      Serial.print(accelerationMagnitude, 2);
-      Serial.println(" g");
-
-      Serial.print("Gyroscope magnitude: ");
-      Serial.print(gyroMagnitude, 1);
-      Serial.println(" dps");
-
-      shakingInProgress = false;
-      shakeStartTime = 0;
-      lastShakeSampleTime = 0;
-
-      startMovementAlert();
-      motionCooldownUntil = now + MOTION_COOLDOWN_MS;
-    }
-  }
-  else if (
-    shakingInProgress &&
-    (now - lastShakeSampleTime > SHAKE_GAP_TOLERANCE_MS)
-  ) {
-    // Movement stopped for longer than the allowed short pause:
-    // reset the 10-second timer.
-    shakingInProgress = false;
-    shakeStartTime = 0;
-    lastShakeSampleTime = 0;
-    Serial.println("HAND-SHAKING STOPPED - 10-SECOND TIMER RESET");
-  }
-}
-
-// ====================================================
-// START MOVEMENT ALERT
-// ====================================================
-
-void startMovementAlert() {
-
-  if (alertActive) {
-    return;
-  }
-
-  alertActive = true;
-  smsSent = false;
-
-  alertReason = "VIGOROUS MOVEMENT DETECTED";
-
-  alertStartTime = millis();
-
-  buzzerState = false;
-  lastBuzzerTime = 0;
-
-  systemStatus = "MOVEMENT ALERT - CANCEL WITHIN 20 SECONDS";
-
-  digitalWrite(GREEN_LED, LOW);
-  digitalWrite(RED_LED, HIGH);
-
-  Serial.println("==============================");
-  Serial.println("MOVEMENT ALARM STARTED");
-  Serial.println("PRESS CANCEL WITHIN 5 SECONDS");
-  Serial.println("==============================");
-}
-
-// ====================================================
-// CANCEL ALERT
-// ====================================================
-
-void cancelAlert() {
-
-  if (!alertActive) {
-    return;
-  }
-
-  alertActive = false;
-  smsSent = false;
-
-  digitalWrite(BUZZER_PIN, LOW);
-  digitalWrite(RED_LED, LOW);
-  digitalWrite(GREEN_LED, HIGH);
-
-  buzzerState = false;
-
-  systemStatus = "ALERT CANCELLED";
-
-  Serial.println("ALERT CANCELLED BY USER");
-
-  if (Blynk.connected()) {
-    Blynk.virtualWrite(V0, systemStatus);
-    Blynk.virtualWrite(V5, 0);
-  }
-}
-
-// ====================================================
-// BUZZER AND COUNTDOWN
-// ====================================================
-
-void updateBuzzer() {
-
-  if (!alertActive) {
-
-    digitalWrite(BUZZER_PIN, LOW);
-    return;
-  }
-
-  unsigned long now = millis();
-
-  if (now - lastBuzzerTime >= 250) {
-
-    lastBuzzerTime = now;
-
-    buzzerState = !buzzerState;
-
-    digitalWrite(
-      BUZZER_PIN,
-      buzzerState ? HIGH : LOW
-    );
-  }
-
-  digitalWrite(RED_LED, HIGH);
-  digitalWrite(GREEN_LED, LOW);
-
-  unsigned long elapsed = now - alertStartTime;
-
-  unsigned long remaining =
-    elapsed >= CANCEL_COUNTDOWN_MS
-    ? 0
-    : (CANCEL_COUNTDOWN_MS - elapsed) / 1000;
-
-  static unsigned long lastCountdownPrint = 0;
-
-  if (now - lastCountdownPrint >= 1000) {
-
-    lastCountdownPrint = now;
-
-    Serial.print("SMS COUNTDOWN: ");
-    Serial.print(remaining);
-    Serial.println(" seconds");
-  }
-
-  if (elapsed >= CANCEL_COUNTDOWN_MS && !smsSent) {
-
-    smsSent = true;
-
-    Serial.println("COUNTDOWN COMPLETE");
-    Serial.println("SENDING EMERGENCY SMS");
-
-    sendEmergencySMS();
-
-    alertActive = false;
-
-    digitalWrite(BUZZER_PIN, LOW);
-    digitalWrite(RED_LED, LOW);
-    digitalWrite(GREEN_LED, HIGH);
-  }
-}
-
-// ====================================================
-// MANUAL SOS
-// ====================================================
-
-void triggerManualSOS() {
-
-  if (alertActive) {
-    return;
-  }
-
-  Serial.println("MANUAL SOS ACTIVATED");
-
-  alertActive = true;
-  alertReason = "MANUAL SOS EMERGENCY";
-
-  digitalWrite(GREEN_LED, LOW);
-  digitalWrite(RED_LED, HIGH);
-  digitalWrite(BUZZER_PIN, HIGH);
-
-  systemStatus = "MANUAL SOS - SENDING SMS";
-
-  // Manual SOS sends SMS immediately.
-
-  sendEmergencySMS();
-
-  alertActive = false;
-
-  digitalWrite(BUZZER_PIN, LOW);
-  digitalWrite(RED_LED, LOW);
-  digitalWrite(GREEN_LED, HIGH);
-}
-
-// ====================================================
-// WAIT FOR GSM RESPONSE
-// ====================================================
-
-bool waitForGSMResponse(
-  const char *expected,
-  unsigned long timeout
-) {
-
+// =====================================================
+// GSM HELPERS
+// =====================================================
+
+bool waitForGSM(const char *expected, uint32_t timeout) {
   String response = "";
-
   unsigned long start = millis();
 
   while (millis() - start < timeout) {
-
-    while (GSMserial.available()) {
-
-      char c = GSMserial.read();
-
+    while (gsmSerial.available()) {
+      char c = gsmSerial.read();
       Serial.write(c);
-
       response += c;
 
       if (response.indexOf(expected) >= 0) {
         return true;
       }
 
+      // Keep response from growing indefinitely.
       if (response.length() > 500) {
         response.remove(0, 250);
       }
     }
 
-    delay(2);
+    delay(5);
   }
 
   return false;
 }
 
-// ====================================================
-// SEND SMS
-// ====================================================
+void initializeGSM() {
+  Serial.println("Initializing SIM800L...");
 
-bool sendSMS(String message) {
+  gsmSerial.println("AT");
+  delay(1000);
 
-  Serial.println("Starting SMS submission...");
+  gsmSerial.println("ATE0");
+  delay(500);
 
-  while (GSMserial.available()) {
-    GSMserial.read();
-  }
+  gsmSerial.println("AT+CMEE=2");
+  delay(500);
 
-  GSMserial.println("AT");
+  gsmSerial.println("AT+CSCS=\"GSM\"");
+  delay(500);
 
-  if (!waitForGSMResponse("OK", 3000)) {
-    Serial.println("GSM NOT RESPONDING");
-    return false;
-  }
+  gsmSerial.println("AT+CMGF=1");
+  delay(500);
 
-  GSMserial.println("AT+CMEE=2");
+  gsmSerial.println("AT+CPIN?");
+  delay(1000);
 
-  if (!waitForGSMResponse("OK", 3000)) {
-    return false;
-  }
-
-  GSMserial.println("AT+CSCS=\"GSM\"");
-
-  if (!waitForGSMResponse("OK", 3000)) {
-    return false;
-  }
-
-  GSMserial.println("AT+CMGF=1");
-
-  if (!waitForGSMResponse("OK", 3000)) {
-    Serial.println("SMS TEXT MODE FAILED");
-    return false;
-  }
-
-  GSMserial.print("AT+CMGS=\"");
-  GSMserial.print(EMERGENCY_PHONE);
-  GSMserial.println("\"");
-
-  if (!waitForGSMResponse(">", 5000)) {
-    Serial.println("SMS PROMPT NOT RECEIVED");
-    return false;
-  }
-
-  GSMserial.print(message);
-  GSMserial.write(26);
-
-  Serial.println("Waiting for network response...");
-
-  if (!waitForGSMResponse("+CMGS:", 20000)) {
-    Serial.println("SMS SUBMISSION FAILED");
-    return false;
-  }
-
-  if (!waitForGSMResponse("OK", 5000)) {
-    Serial.println("SMS FINAL OK NOT RECEIVED");
-    return false;
-  }
-
-  Serial.println("SMS ACCEPTED BY NETWORK");
-
-  return true;
+  checkGSMRegistration();
 }
 
-// ====================================================
-// EMERGENCY SMS WITH GPS
-// ====================================================
+void checkGSMRegistration() {
+  gsmSerial.println("AT+CREG?");
+  delay(500);
 
-void sendEmergencySMS() {
+  String response = "";
 
-  Serial.println("Preparing emergency SMS...");
-
-  String message = "";
-
-  message += "ESP32 WEARABLE EMERGENCY ALERT\n";
-  message += "Alert: ";
-  message += alertReason;
-  message += "\n";
-
-  message += "Acceleration: ";
-  message += String(accelerationMagnitude, 2);
-  message += " g\n";
-
-  message += "Gyro: ";
-  message += String(gyroMagnitude, 1);
-  message += " dps\n";
-
-  // These are algorithm-derived estimates, not medical-grade readings.
-  if (vitalsValid) {
-    message += "Approx. Heart Rate: ";
-    message += String(calculatedHeartRate);
-    message += " BPM\n";
-    message += "Approx. Oxygen Level (SpO2): ";
-    message += String(calculatedSpO2);
-    message += " %\n";
-  } else {
-    message += "Heart Rate: Not available\n";
-    message += "Oxygen Level (SpO2): Not available\n";
+  while (gsmSerial.available()) {
+    response += (char)gsmSerial.read();
   }
 
-  if (
-    gps.location.isValid() &&
-    gps.location.age() < 30000
-  ) {
+  gsmRegistered =
+    response.indexOf(",1") >= 0 ||
+    response.indexOf(",5") >= 0;
 
-    double latitude = gps.location.lat();
-    double longitude = gps.location.lng();
+  Serial.print("GSM: ");
+  Serial.println(gsmRegistered ? "REGISTERED" : "NOT REGISTERED");
+}
 
-    message += "GPS LOCATION:\n";
+// =====================================================
+// EMERGENCY SMS
+// =====================================================
 
+bool sendEmergencySMS() {
+  Serial.println();
+  Serial.println("Sending emergency SMS...");
+
+  // Apply the exact settings that worked in your
+  // previous SIM800L diagnostic test.
+  gsmSerial.println("AT+CMEE=2");
+  delay(500);
+
+  gsmSerial.println("AT+CSCS=\"GSM\"");
+  delay(500);
+
+  gsmSerial.println("AT+CMGF=1");
+  delay(500);
+
+  // Confirm modem is ready.
+  gsmSerial.println("AT");
+  if (!waitForGSM("OK", 5000)) {
+    Serial.println("GSM AT command failed");
+    return false;
+  }
+
+  while (gsmSerial.available()) {
+    gsmSerial.read();
+  }
+
+  gsmSerial.print("AT+CMGS=\"");
+  gsmSerial.print(EMERGENCY_PHONE);
+  gsmSerial.println("\"");
+
+  // Wait for SMS prompt.
+  if (!waitForGSM(">", 10000)) {
+    Serial.println("SMS prompt not received");
+    return false;
+  }
+
+  String message = "";
+  message += "EMERGENCY ALERT - WEARABLE SYSTEM\n";
+  message += "Manual SOS activated.\n";
+
+  message += "Acceleration (m/s2): ";
+  message += String(ax, 2) + ", ";
+  message += String(ay, 2) + ", ";
+  message += String(az, 2) + "\n";
+
+  message += "Gyro (rad/s): ";
+  message += String(gx, 2) + ", ";
+  message += String(gy, 2) + ", ";
+  message += String(gz, 2) + "\n";
+
+  message += "MAX30102 IR: ";
+  message += String(maxIR) + "\n";
+
+  if (gpsFixed) {
+    message += "Location:\n";
     message += "Latitude: ";
-    message += String(latitude, 6);
-    message += "\n";
-
+    message += String(latitude, 6) + "\n";
     message += "Longitude: ";
-    message += String(longitude, 6);
-    message += "\n";
+    message += String(longitude, 6) + "\n";
 
-    message += "Map: https://maps.google.com/?q=";
+    message += "Google Maps:\n";
+    message += "https://maps.google.com/?q=";
     message += String(latitude, 6);
     message += ",";
     message += String(longitude, 6);
+  } else {
+    message += "GPS: NO FIX";
   }
 
-  else {
+  gsmSerial.print(message);
+  delay(500);
 
-    message += "GPS: LOCATION NOT AVAILABLE";
+  // Ctrl+Z submits the SMS.
+  gsmSerial.write(26);
+
+  Serial.println("Waiting for network response...");
+
+  bool submitted = waitForGSM("+CMGS:", 60000);
+
+  if (!submitted) {
+    Serial.println("SMS submission failed");
+    return false;
   }
 
-  Serial.println(message);
+  // Wait for final modem OK.
+  bool modemOK = waitForGSM("OK", 10000);
 
-  bool success = sendSMS(message);
-
-  if (success) {
-
-    systemStatus = "EMERGENCY SMS SUBMITTED";
-
-    Serial.println("EMERGENCY SMS SUCCESSFUL");
-
-    if (Blynk.connected()) {
-
-      Blynk.logEvent(
-        "possible_event",
-        "Wearable emergency alert: " + alertReason
-      );
-    }
+  if (modemOK) {
+    Serial.println("SMS SUBMITTED SUCCESSFULLY");
+    return true;
   }
 
-  else {
+  Serial.println("No final OK received");
+  return false;
+}
 
-    systemStatus = "SMS FAILED - CHECK GSM";
+// =====================================================
+// ALARM CONTROL
+// =====================================================
 
-    Serial.println("EMERGENCY SMS FAILED");
+void triggerSOS(const char *reason) {
+  if (alarmActive) return;
+
+  alarmActive = true;
+  smsSent = false;
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("       EMERGENCY ALERT");
+  Serial.println("================================");
+  Serial.println(reason);
+
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(RED_LED, HIGH);
+  digitalWrite(BUZZER_PIN, HIGH);
+
+  // Update Blynk alarm status.
+  if (Blynk.connected()) {
+    Blynk.virtualWrite(V5, 1);
+    Blynk.logEvent(
+      "possible_event",
+      "Wearable SOS activated. Check the wearer."
+    );
   }
+
+  // Send only one SMS per alarm activation.
+  smsSent = sendEmergencySMS();
+
+  Serial.println("SMS result: ");
+  Serial.println(smsSent ? "SUBMITTED" : "FAILED");
+}
+
+void cancelAlarm() {
+  alarmActive = false;
+  smsSent = false;
+  redState = false;
+
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(GREEN_LED, HIGH);
+
+  Serial.println("ALARM CANCELLED");
 
   if (Blynk.connected()) {
-
-    Blynk.virtualWrite(V0, systemStatus);
     Blynk.virtualWrite(V5, 0);
+    Blynk.virtualWrite(V0, "ALARM OFF");
   }
 }
 
-// ====================================================
-// BLYNK UPDATE
-// ====================================================
+void updateAlarmOutputs() {
+  if (alarmActive) {
+    if (millis() - lastBlink >= 400) {
+      lastBlink = millis();
+      redState = !redState;
+
+      digitalWrite(RED_LED, redState);
+      digitalWrite(BUZZER_PIN, redState);
+    }
+  } else {
+    digitalWrite(RED_LED, LOW);
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(GREEN_LED, HIGH);
+  }
+}
+
+// =====================================================
+// BUTTONS
+// =====================================================
+
+void checkButtons() {
+  bool currentSOS = digitalRead(SOS_BUTTON);
+  bool currentCancel = digitalRead(CANCEL_BUTTON);
+
+  // SOS pressed
+  if (previousSOS == HIGH && currentSOS == LOW) {
+    triggerSOS("Physical SOS button pressed");
+  }
+
+  // Cancel pressed
+  if (previousCancel == HIGH && currentCancel == LOW) {
+    cancelAlarm();
+  }
+
+  previousSOS = currentSOS;
+  previousCancel = currentCancel;
+}
+
+// =====================================================
+// BLYNK
+// =====================================================
+
+BLYNK_CONNECTED() {
+  Serial.println("BLYNK CONNECTED");
+  Blynk.virtualWrite(V0, "SYSTEM ONLINE");
+}
 
 void updateBlynk() {
+  if (!Blynk.connected()) return;
 
-  if (!Blynk.connected()) {
-    return;
-  }
+  Blynk.virtualWrite(V0, alarmActive ? "ALARM ON" : "NORMAL");
+  Blynk.virtualWrite(V1, maxIR);
 
-  Blynk.virtualWrite(V0, systemStatus);
-
-  if (maxReady) {
-    if (vitalsValid) {
-      Blynk.virtualWrite(V8, calculatedHeartRate);
-      Blynk.virtualWrite(V9, calculatedSpO2);
-    } else {
-      Blynk.virtualWrite(V8, 0);
-      Blynk.virtualWrite(V9, 0);
-    }
-  }
-
-  if (
-    gps.location.isValid() &&
-    gps.location.age() < 30000
-  ) {
-
-    Blynk.virtualWrite(V2, gps.location.lat());
-    Blynk.virtualWrite(V3, gps.location.lng());
+  if (gpsFixed) {
+    Blynk.virtualWrite(V2, latitude);
+    Blynk.virtualWrite(V3, longitude);
   }
 
   Blynk.virtualWrite(V4, accelerationMagnitude);
-  Blynk.virtualWrite(V5, alertActive ? 1 : 0);
+  Blynk.virtualWrite(V5, alarmActive ? 1 : 0);
 }
 
-// ====================================================
-// BLYNK BUTTONS
-// ====================================================
-
-// V6 = Cancel button
-
-BLYNK_WRITE(V6) {
-
-  if (param.asInt() == 1) {
-    cancelAlert();
-  }
-}
-
-// V7 = Manual SOS button
-
+// App SOS button: configure a Blynk Button on V7.
+// Use PUSH mode.
 BLYNK_WRITE(V7) {
-
   if (param.asInt() == 1) {
-    triggerManualSOS();
+    triggerSOS("Blynk application SOS button pressed");
   }
 }
 
-// ====================================================
+// App Cancel button: configure a Blynk Button on V6.
+// Use PUSH mode.
+BLYNK_WRITE(V6) {
+  if (param.asInt() == 1) {
+    cancelAlarm();
+  }
+}
+
+// =====================================================
+// WIFI AND BLYNK RECONNECTION
+// =====================================================
+
+void reconnectWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  if (millis() - lastWiFiAttempt >= 10000) {
+    lastWiFiAttempt = millis();
+
+    Serial.println("Reconnecting WiFi...");
+    WiFi.disconnect();
+    WiFi.begin(ssid, pass);
+  }
+}
+
+void reconnectBlynk() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (Blynk.connected()) return;
+
+  if (millis() - lastBlynkAttempt >= 5000) {
+    lastBlynkAttempt = millis();
+
+    Serial.println("Connecting to Blynk...");
+    Blynk.connect(1000);
+  }
+}
+
+// =====================================================
+// SERIAL STATUS
+// =====================================================
+
+void printStatus() {
+  Serial.println();
+  Serial.println("-------- SENSOR DATA --------");
+
+  if (mpuAvailable) {
+    Serial.printf(
+      "ACC (m/s2): %.2f, %.2f, %.2f\n",
+      ax, ay, az
+    );
+
+    Serial.printf(
+      "GYRO (rad/s): %.2f, %.2f, %.2f\n",
+      gx, gy, gz
+    );
+
+    Serial.printf(
+      "ACC MAGNITUDE: %.2f m/s2\n",
+      accelerationMagnitude
+    );
+  } else {
+    Serial.println("MPU: NOT AVAILABLE");
+  }
+
+  if (maxAvailable) {
+    Serial.print("MAX30102 IR: ");
+    Serial.println(maxIR);
+  } else {
+    Serial.println("MAX30102: NOT AVAILABLE");
+  }
+
+  if (gpsFixed) {
+    Serial.print("GPS LAT: ");
+    Serial.println(latitude, 6);
+
+    Serial.print("GPS LONG: ");
+    Serial.println(longitude, 6);
+  } else {
+    Serial.println("GPS: NO FIX");
+  }
+
+  Serial.print("GSM: ");
+  Serial.println(gsmRegistered ? "REGISTERED" : "CHECK NETWORK");
+
+  Serial.print("WiFi: ");
+  Serial.println(
+    WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED"
+  );
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("WiFi IP: ");
+    Serial.println(WiFi.localIP());
+
+    Serial.print("WiFi RSSI: ");
+    Serial.println(WiFi.RSSI());
+  }
+
+  Serial.print("BLYNK: ");
+  Serial.println(Blynk.connected() ? "CONNECTED" : "DISCONNECTED");
+
+  Serial.print("ALARM: ");
+  Serial.println(alarmActive ? "ON" : "OFF");
+
+  Serial.print("SMS: ");
+  Serial.println(smsSent ? "SUBMITTED" : "NOT SUBMITTED");
+
+  Serial.println("-----------------------------");
+}
+
+// =====================================================
 // SETUP
-// ====================================================
+// =====================================================
 
 void setup() {
-
   Serial.begin(115200);
-
   delay(1000);
 
   Serial.println();
   Serial.println("================================");
-  Serial.println("ESP32 WEARABLE MOVEMENT ALERT");
+  Serial.println(" ESP32 WEARABLE ALERT SYSTEM");
   Serial.println("================================");
 
+  // GPIO setup
   pinMode(GREEN_LED, OUTPUT);
   pinMode(RED_LED, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
@@ -894,86 +677,47 @@ void setup() {
   digitalWrite(RED_LED, LOW);
   digitalWrite(BUZZER_PIN, LOW);
 
-  // ---------------- I2C ----------------
-
-  Wire.begin(21, 22);
+  // I2C setup
+  Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(100000);
 
-  // ---------------- MPU6500 ----------------
+  Serial.println("Initializing MPU...");
+  mpuAvailable = initializeMPU();
 
-  Serial.println("Checking MPU6500...");
+  Serial.println("Initializing MAX30102...");
+  maxAvailable = initializeMAX30102();
 
-  mpuReady = setupMPU6500();
-
-  Serial.println(
-    mpuReady ? "MPU6500 READY" : "MPU6500 NOT FOUND"
-  );
-
-  // ---------------- MAX30102 ----------------
-
-  Serial.println("Checking MAX30102...");
-
-  maxReady = maxSensor.begin(
-    Wire,
-    I2C_SPEED_STANDARD
-  );
-
-  if (maxReady) {
-
-    Serial.println("MAX30102 READY");
-
-    // brightness, sample average, LED mode (2=Red+IR),
-    // sample rate, pulse width, ADC range
-    maxSensor.setup(0x1F, 4, 2, 100, 411, 4096);
-
-    maxSensor.setPulseAmplitudeRed(0x1F);
-    maxSensor.setPulseAmplitudeIR(0x1F);
-    maxSensor.setPulseAmplitudeGreen(0);
-  }
-
-  else {
-
-    Serial.println("MAX30102 NOT FOUND");
-  }
-
-  // ---------------- GPS ----------------
-
-  GPSserial.begin(
+  // GPS UART
+  gpsSerial.begin(
     9600,
     SERIAL_8N1,
     GPS_RX,
     GPS_TX
   );
 
-  Serial.println("GPS UART STARTED");
+  Serial.println("GPS UART READY");
 
-  // ---------------- GSM ----------------
-
-  GSMserial.begin(
+  // GSM UART
+  gsmSerial.begin(
     9600,
     SERIAL_8N1,
     GSM_RX,
     GSM_TX
   );
 
-  Serial.println("GSM UART STARTED");
+  delay(2000);
+  initializeGSM();
 
-  delay(1500);
-
-  // ---------------- WIFI ----------------
-
-  Serial.println("Connecting to WiFi...");
-
+  // WiFi
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, pass);
 
+  Serial.println("Connecting to WiFi...");
+
   unsigned long wifiStart = millis();
 
-  while (
-    WiFi.status() != WL_CONNECTED &&
-    millis() - wifiStart < 15000
-  ) {
-
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - wifiStart < 15000) {
     delay(500);
     Serial.print(".");
   }
@@ -981,137 +725,87 @@ void setup() {
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-
-    Serial.println("WIFI CONNECTED");
-
-    Serial.print("IP: ");
+    Serial.print("WiFi connected. IP: ");
     Serial.println(WiFi.localIP());
-
-    Blynk.config(BLYNK_AUTH_TOKEN);
-    Blynk.connect(3000);
+  } else {
+    Serial.println("WiFi not connected. Will retry.");
   }
 
-  else {
+  // Blynk non-blocking configuration
+  Blynk.config(
+    BLYNK_AUTH_TOKEN,
+    "blynk.cloud",
+    80
+  );
 
-    Serial.println("WIFI NOT CONNECTED");
-    Serial.println("GSM SMS CAN STILL WORK");
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.connect(5000);
   }
-
-  timer.setInterval(1000L, updateBlynk); // V8=estimated BPM, V9=estimated SpO2
-
-  systemStatus = "WEARABLE MONITORING ACTIVE";
 
   digitalWrite(GREEN_LED, HIGH);
 
   Serial.println();
-  Serial.println("================================");
-  Serial.println("SYSTEM READY");
-  Serial.println("10-SECOND HAND-SHAKING DETECTION ACTIVE");
-  Serial.print("Shake thresholds: |acc magnitude - 1g| >= ");
-  Serial.print(ACCEL_SHAKE_DEVIATION_G);
-  Serial.print(" g OR gyro >= ");
-  Serial.print(GYRO_SHAKE_THRESHOLD_DPS);
-  Serial.println(" dps for 10 seconds.");
-  Serial.println("GREEN LED: GPIO 33");
-  Serial.println("BUZZER: GPIO 25");
-  Serial.println("RED LED: GPIO 32");
-  Serial.println("================================");
+  Serial.println("SYSTEM INITIALIZATION COMPLETE");
+  Serial.println("Press SOS button for emergency SMS.");
+  Serial.println("Press CANCEL button to stop alarm.");
 }
 
-// ====================================================
+// =====================================================
 // MAIN LOOP
-// ====================================================
+// =====================================================
 
 void loop() {
-
-  // GPS
-
-  updateGPS();
+  // Keep GPS data flowing.
+  readGPS();
 
   // WiFi and Blynk
+  reconnectWiFi();
+  reconnectBlynk();
 
-  if (WiFi.status() == WL_CONNECTED) {
-
-    if (!Blynk.connected()) {
-      Blynk.connect(500);
-    }
-
+  if (Blynk.connected()) {
     Blynk.run();
   }
 
-  timer.run();
+  // Read sensors every 200 ms.
+  if (millis() - lastSensorRead >= 200) {
+    lastSensorRead = millis();
 
-  unsigned long now = millis();
-
-  // MPU6500: 50 Hz
-
-  if (
-    mpuReady &&
-    now - lastMPURead >= 20
-  ) {
-
-    lastMPURead = now;
-
-    if (readMPU6500()) {
-
-      processVigorousMovement();
-
-      Serial.print("ACC: ");
-
-      Serial.print(accX, 2);
-      Serial.print(", ");
-
-      Serial.print(accY, 2);
-      Serial.print(", ");
-
-      Serial.print(accZ, 2);
-
-      Serial.print(" | MAG: ");
-      Serial.print(accelerationMagnitude, 2);
-
-      Serial.print(" g | GYRO: ");
-      Serial.print(gyroMagnitude, 1);
-
-      Serial.println(" dps");
+    if (mpuAvailable) {
+      if (!readMPU()) {
+        Serial.println("MPU read error");
+      }
     }
+
+    readMAX30102();
   }
 
-  // MAX30102 FIFO: service continuously to avoid losing samples.
-  readMAX30102();
+  // Buttons and alarm
+  checkButtons();
+  updateAlarmOutputs();
 
-  // Physical SOS button
+  // Blynk data every 2 seconds
+  static unsigned long lastBlynkUpdate = 0;
 
-  if (
-    digitalRead(SOS_BUTTON) == LOW &&
-    now - lastSOSPress >= BUTTON_DEBOUNCE_MS
-  ) {
-
-    lastSOSPress = now;
-
-    triggerManualSOS();
+  if (millis() - lastBlynkUpdate >= 2000) {
+    lastBlynkUpdate = millis();
+    updateBlynk();
   }
 
-  // Physical Cancel button
+  // Serial status every 3 seconds
+  static unsigned long lastPrint = 0;
 
-  if (
-    digitalRead(CANCEL_BUTTON) == LOW &&
-    now - lastCancelPress >= BUTTON_DEBOUNCE_MS
-  ) {
-
-    lastCancelPress = now;
-
-    cancelAlert();
+  if (millis() - lastPrint >= 3000) {
+    lastPrint = millis();
+    printStatus();
   }
 
-  // Alarm
+  // GSM registration check every 30 seconds
+  static unsigned long lastGSMCheck = 0;
 
-  updateBuzzer();
-
-  // Normal LED status
-
-  if (!alertActive) {
-
-    digitalWrite(RED_LED, LOW);
-    digitalWrite(GREEN_LED, HIGH);
+  if (millis() - lastGSMCheck >= 30000) {
+    lastGSMCheck = millis();
+    checkGSMRegistration();
   }
+
+  delay(5);
 }
